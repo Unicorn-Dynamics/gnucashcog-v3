@@ -146,8 +146,10 @@ ledger). GnuCash requires every `Transaction`'s `Split`s to sum to zero.
 Rather than inventing a fictitious counterparty account, the `--data-dir`
 loader (`load_fallback()` in `sync_fincosys.py`) synthesizes the
 offsetting split into a placeholder account named `Imbalance-<category>`,
-scoped per entity (account code `IMBALANCE-<entity_code>-<category>`,
-e.g. `IMBALANCE-SLG-PAYMENT`). This mirrors the convention GnuCash's own
+scoped per entity (account code `<entity_code>-Imbalance-<category>`,
+e.g. `SLG-Imbalance-PAYMENT`). A row with no `category` is bucketed by its
+`xero_account_code`, and only a row with neither goes to `UNCATEGORIZED`.
+This mirrors the convention GnuCash's own
 OFX/QIF importers use internally: `libgnucash/engine/Scrub.cpp`
 (`get_balance_split()`) creates an account literally named
 `Imbalance-<commodity-mnemonic>` of type `ACCT_TYPE_BANK` to hold the
@@ -157,8 +159,8 @@ currency -- fincosys already classifies every row into a `category`
 (`INCOME`, `PAYMENT`, `FEE`, `CARD_PURCHASE`, ...), and the case is
 entity-scoped forensic analysis rather than personal bookkeeping, so a
 single per-currency suspense account would bury the very distinctions a
-forensic accountant needs (e.g. keeping `IMBALANCE-SLG-PAYMENT` distinct
-from `IMBALANCE-RST-FEE`).
+forensic accountant needs (e.g. keeping `SLG-Imbalance-PAYMENT` distinct
+from `RST-Imbalance-FEE`).
 
 These accounts are placeholders for further work, not a claim that the
 offsetting side is unknowable -- reconciling them against the actual
@@ -202,6 +204,42 @@ slot would. Wiring a proper KVP-backed idempotency key through the Python
 bindings (via a new SWIG-exposed `xaccTransSetOnlineID`/`GetOnlineID`, or
 equivalent) is an open follow-up, not something this tool works around
 silently.
+
+### Account codes are the same on both input paths
+
+Accounts are matched by **code** (`GetCode()`), so `--data-dir` and `--feed`
+must code the same account the same way, or a book built with one and later
+synced with the other grows a second, parallel account tree. Every existing
+transaction is skipped as already synced, every new one lands in the new
+tree, and each entity's history ends up split between the two.
+
+Both loaders therefore use the codes accospace's `GnuCashSyncExporter` emits:
+
+| account | code |
+|---|---|
+| entity root | `<entity_code>` |
+| bank account | `<account_number>` |
+| imbalance placeholder | `<entity_code>-Imbalance-<category, else Xero code, else UNCATEGORIZED>` |
+
+`tests/test_loader_equivalence.py` checks this against a feed accospace
+actually produced from the same data directory.
+
+**Books built before this change** used `ENTITY-<entity_code>`,
+`BANK-<account_number>` and `IMBALANCE-<entity_code>-<category>`. `--apply`
+adopts such accounts instead of duplicating them: when it cannot find an
+account under its current code, it looks for the old one and, if found,
+changes that account's code in place, keeping its name, type and
+transactions. After one run the book uses the current codes throughout.
+
+One placeholder can keep its old code. A row with a Xero code but no
+category used to go to `IMBALANCE-<entity>-UNCATEGORIZED`; it now goes to
+`<entity>-Imbalance-<xero code>`. The old `UNCATEGORIZED` placeholder may
+also hold rows that really are uncategorized, so it is not renamed to a
+Xero code: it keeps its old code and its existing splits, and the
+Xero-coded placeholder starts empty for later rows. Nothing is posted twice.
+Account *types* still differ between the loaders (entity root `ASSET` vs
+`EQUITY`, imbalance `BANK` vs `EXPENSE`); an account keeps whichever type
+it was created with.
 
 ## Tests
 
@@ -360,6 +398,60 @@ makes the flag safe to turn on: a book already imported from a
 single-currency document sees the same account codes and the same txids, so
 re-importing stays a no-op rather than duplicating every account.
 
+### One entity, one set of accounts — even under two codes
+
+`entity.code` decides which accounts a record books to, and this corpus holds
+one entity under two codes: fincosys's `MASTER_ENTITIES.json` gives the entity
+at QBO realm `1366568670` the code `RDH` and lists `DRH` among its
+`qbo_aliases`, while two documents in `entity-regima-dr-h-uk` declare the
+alias.
+
+Read literally that is two entities, and a corpus-wide run read it that way:
+two sets of `COMM-*` accounts, and the same 267 invoices booked into both,
+because the record ids differ only in the code segment and nothing could see
+them as one record. Revenue, receivables and VAT were each double-counted.
+
+`--master-entities` supplies the map, and the canonical code is then what the
+accounts and the txid are built from:
+
+```bash
+python3 commerce_import.py --repos-root ~/fincosys-repos \
+    --master-entities ../fincosys/data \
+    --out commerce_feed.json
+```
+
+| | without the flag | with it |
+|---|---:|---:|
+| entities booked | 4 (`DRH`, `DRHW`, `RDH`, `RZL`) | **3** |
+| accounts | 16 | **12** |
+| transactions | 14,042 | **13,785** |
+| collapsed as one record captured twice | 999 | **1,256** |
+| conflicts, not booked | 1 | **1** |
+
+The two captures of one invoice now collide on txid, which hands them to the
+machinery that already resolves a record captured twice: the better capture
+is kept, and copies that disagree on the amount charged are reported and left
+unbooked. The 257 transactions that go away are the 267 aliased invoices less
+the 10 EUR ones the currency rule above rejects; the single conflict is
+unchanged, so resolving the alias neither created a conflict nor hid one.
+
+Each booked transaction keeps `record_id` and `declared_entity_code` in its
+metadata, because the txid may no longer be the id its document gave it and
+that id is what ties the transaction back to a document sealed by sha256 in
+its repository's manifest.
+
+Two aliases are refused rather than applied — one that is itself a canonical
+code (`DRH`/`DRHW` have been conflated in this corpus before) and one two
+entities both claim — and the refusal is printed. Without the flag, the run
+prints that no aliases were resolved and what that means: an entity booked
+twice inside a clean-looking plan is the failure this exists to stop.
+
+**It cannot retract a booking already made.** A book applied from a plan built
+without the map holds those invoices twice, under both txids, in both sets of
+accounts. Re-applying with the map adds nothing and removes nothing; the
+stale transactions and the four `COMM-DRH-*` accounts stay until someone
+deletes them.
+
 `tests/test_commerce_import.py` ends with four cross-repo contract tests over
 real captured records. The Shopify ones
 (`tests/fixtures/commerce_shopify_rzl.json`) run `convert()` into
@@ -388,3 +480,74 @@ Two things, both driven off the `metadata` the importer carries through:
   `CONFIDENCE_COMMERCE_PARTIAL`. Both tiers match accospace's
   `extracted` / `partial_capture` truth values, so a hypergraph built from
   these atoms and one built there from the same records agree.
+
+## Placing a document into its entity repository — `commerce_place.py`
+
+`commerce_import.py` reads a `fincosys-commerce-sync/v1` document wherever it
+is. `commerce_place.py` decides **where that document belongs**, writes it
+there, and seals it by SHA-256 in the repository's own manifest. It is the
+step that used to be done by hand — pointing accospace's producer `--out`
+straight into an entity checkout and typing the manifest afterwards.
+
+```bash
+# dry run (the default): resolve, verify, print what would be written
+python3 commerce_place.py <document>... \
+    --repos-root ~/fincosys-repos \
+    --master-entities ../../../../fincosys-core/data
+
+# write it
+python3 commerce_place.py <document>... \
+    --repos-root ~/fincosys-repos \
+    --master-entities ../../../../fincosys-core/data \
+    --note "Placed by the scheduled run of 2026-12-14." --apply
+
+# stage it, for a repository that answers 403 on push
+python3 commerce_place.py <document>... \
+    --staged-repo ../../../../fincosys-core/staging \
+    --repo-name entity-rzl --apply
+```
+
+What it writes, per document:
+
+| | |
+|---|---|
+| the document | `accounting/shopify/raw-json/` or `accounting/qbo/reports/`, by the source it declares, under the producer's own filename |
+| the manifest | `integrations/manifests/<date>_<source>_sync.json`, naming every artifact with its sha256, record count and per-key totals |
+
+Four things it refuses, each from a way a document has gone wrong here before:
+
+- **A document that does not book.** Verification is the placement step, not a
+  thing to remember before it: every record goes through
+  `commerce_import.convert()` first, and a document holding a record whose
+  components do not reconcile to its own stated total is not written at all.
+- **A destination the evidence does not settle.** `--master-entities`
+  cross-checks the document's own `entity.repository` against
+  `MASTER_ENTITIES.json`'s `canonical_repo`, and they genuinely disagree about
+  one entity in this corpus: RZL's documents all declare
+  `fincosys/entity-rzl`, which is the repository that holds them, while the
+  registry says `entity-regima-zone-uk`. Either choice writes into a tree the
+  other side does not read, so this stops and asks for `--repo-name`, and
+  records the disagreement as a manifest `findings` entry when told.
+- **A repository that is not checked out.** With `--repos-root` the directory
+  must already exist; creating one named after a repository that is not there
+  is how a document ends up in a tree nobody commits. `--staged-repo` creates
+  it, because that is the point.
+- **Different bytes at a path a manifest has already sealed.** A re-run that
+  places the same document is a no-op and says so; a changed document at the
+  same path stops, because the hash in the manifest is the only
+  tamper-evidence these captures have.
+
+**It does not write the sync log.** `integrations/sync-logs/` carries prose
+about what a capture *means* — which orders settled, what a zero-record window
+says about the ledger as opposed to about the capture — and none of that is
+derivable from the document. A tool that generated it would be inventing the
+one artifact in the pair that carries judgement. `--finding` is the narrow
+exception: a thing the run knows and the document cannot state (a posting
+back-dated into a window an earlier capture already called complete, say) goes
+on the manifest rather than living only in the log.
+
+`tests/test_commerce_place.py` covers all of it, the refusals above most of
+all, and ends with a cross-repo contract test: the same captured document the
+importer's contract test books is run through the placement path, so a
+document that books must also place or the two halves of this repo's commerce
+surface disagree about what is valid.
